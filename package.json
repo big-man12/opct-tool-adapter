@@ -1,0 +1,19 @@
+{
+  "name": "opct-tool-adapter",
+  "version": "0.1.0",
+  "description": "Local LLM tool-calling adapter: makes any Ollama / LM Studio model look like it supports tool calling (OPCT, n8n, Continue ...)",
+  "type": "module",
+  "bin": {
+    "opct-tool-adapter": "bin/adapter.mjs"
+  },
+  "scripts": {
+    "start": "node bin/adapter.mjs start",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": ["bin/", "src/", "tools/", "scripts/", "install.sh", "install.ps1", "README.md"],
+  "keywords": ["ollama", "lmstudio", "tool-calling", "function-calling", "local-llm", "adapter", "proxy", "opct"],
+  "license": "UNLICENSED"
+}
