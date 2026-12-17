@@ -22,13 +22,13 @@ Ollama / LM Studio 앞에 두면, 툴 콜링을 지원하지 않거나 서툰 �
 | `tool_calls` 대신 본문에 JSON 으로 적음 | 본문 속 도구 호출을 찾아 표준 `tool_calls` 로 바꿈 |
 | "이제 ~하겠습니다" 처럼 말로만 진행 | 최종 답으로 넘기지 않고 지금 도구를 호출하라고 다시 받음 |
 | 같은 호출을 계속 반복 | 그 도구를 한 번 빼서 다음 단계로 넘어가게 함 |
-| 컨텍스트 부족 (Ollama 는 GPU 메모리 24GB 미만이면 기본 4k) | `num_ctx` 를 필요한 만큼 늘려 다시 요청하고 모델별로 기억 |
+| 컨텍스트 부족 (모델마다 한도가 다르고, Ollama 는 GPU 메모리 24GB 미만이면 기본 4k) | 모델 한도를 알아내고, 보내기 **전에** 필요한 크기를 계산해 `num_ctx` 를 맞춤. 한도를 넘으면 오래된 도구 결과를 줄여서 보냄 (아래 참고) |
 | 오래 걸리는 응답이 앱 쪽에서 5분 만에 끊김 | 응답을 일찍 시작하고 연결 유지 신호를 보내 끊기지 않게 함 |
 | 모델이 멈춤 | 첫 글자 대기 / 글자 사이 대기로 멈춤을 감지해 빨리 알려 줌 |
 
 모델마다 어떤 방식이 맞는지(기본 툴 콜링 / JSON 방식), 필요한 컨텍스트가 얼마인지는 `~/.opct-tool-adapter/models.json` 에 기억해서 다음부터는 시행착오 없이 처리합니다.
 
-## 설치
+## 설치 · 업데이트
 
 ### macOS · Linux (한 줄)
 ```bash
@@ -46,14 +46,20 @@ irm https://raw.githubusercontent.com/big-man12/opct-tool-adapter/main/install.p
 
 **OPCT 앱을 완전히 종료한 뒤 다시 켜면 적용됩니다.** OPCT 설치 폴더는 건드리지 않습니다.
 
+어댑터가 꺼지면 OPCT 가 로컬 모델을 찾지 못하므로, 자동 시작은 **꺼져도 다시 켜지게** 등록됩니다.
+
+### 업데이트
+**설치할 때와 같은 한 줄 명령을 다시 실행**하면 됩니다. 새 코드를 받아 덮어쓰고, 켜져 있던 어댑터를 새 코드로 다시 켭니다.
+설정(`config.json`)과 모델별 기억(`models.json`)은 `~/.opct-tool-adapter` 에 따로 있어서 그대로 남습니다.
+
 ### 직접 받아서 쓰기
 저장소를 내려받은 뒤 OS 에 맞는 스크립트를 더블클릭/실행하세요.
 
-| | 켜기 | 자동 시작 + OPCT 연결 | 되돌리기 | 모델 점검 |
-|---|---|---|---|---|
-| macOS | `scripts/mac/start-adapter.command` | `scripts/mac/install.command` | `scripts/mac/uninstall.command` | `scripts/mac/check-models.command` |
-| Windows | `scripts\windows\start-adapter.bat` | `scripts\windows\install.bat` | `scripts\windows\uninstall.bat` | `scripts\windows\check-models.bat` |
-| Linux | `scripts/linux/start-adapter.sh` | `scripts/linux/install.sh` | `scripts/linux/uninstall.sh` | `node bin/adapter.mjs check` |
+| | 켜기 | 자동 시작 + OPCT 연결 | 되돌리기 | 진단 | 모델 점검 |
+|---|---|---|---|---|---|
+| macOS | `scripts/mac/start-adapter.command` | `scripts/mac/install.command` | `scripts/mac/uninstall.command` | `scripts/mac/doctor.command` | `scripts/mac/check-models.command` |
+| Windows | `scripts\windows\start-adapter.bat` | `scripts\windows\install.bat` | `scripts\windows\uninstall.bat` | `scripts\windows\doctor.bat` | `scripts\windows\check-models.bat` |
+| Linux | `scripts/linux/start-adapter.sh` | `scripts/linux/install.sh` | `scripts/linux/uninstall.sh` | `node bin/adapter.mjs doctor` | `node bin/adapter.mjs check` |
 
 또는 명령으로:
 ```bash
@@ -61,6 +67,7 @@ node bin/adapter.mjs start            # 켜기
 node bin/adapter.mjs install          # 자동 시작 + OPCT 연결 (--no-link: OPCT 연결 없이)
 node bin/adapter.mjs uninstall        # 되돌리기
 node bin/adapter.mjs status           # 상태
+node bin/adapter.mjs doctor           # 진단: 어댑터 · 모델 서버 · OPCT 연결을 점검하고 해결 방법 안내
 ```
 
 ## 다른 앱에 붙이기
@@ -83,6 +90,27 @@ LM Studio 를 쓰면: `node bin/adapter.mjs start --lmstudio` (모델 서버 `ht
   [12:00:01] gemma3:12b · JSON · 도구 read_file · 모델 3.2초 · 어댑터 1ms · 보정: 기본 툴 콜링 미지원 → JSON 방식
   ```
 - 응답 JSON 에도 `adapter` 항목(방식, 재요청 횟수, 보정 내용, 모델 시간, 어댑터 시간)이 붙습니다. 앱은 이 항목을 무시해도 됩니다.
+
+## 컨텍스트 자동 처리 (모델마다 다름)
+같은 질문이라도 모델마다 읽을 수 있는 길이와 토큰을 세는 방식이 다릅니다. 어댑터는 모델별로 자동으로 맞춥니다.
+
+1. **모델 한도 알아내기** — 처음 보는 모델이면 Ollama 의 `/api/show` 로 그 모델이 원래 읽을 수 있는 최대 길이를 알아내 기억
+2. **모델별 토큰 비율 배우기** — 모델 서버가 알려 주는 실제 토큰 수로 "글자 몇 개가 토큰 1개인지"를 모델마다 배움
+3. **보내기 전에 맞추기** — 필요한 토큰 수를 예측해 `num_ctx` 를 정해서 보냄 (모델 한도와 `maxNumCtx` 를 넘지 않게, 크기가 자주 바뀌지 않게 늘리기만 함)
+4. **넘치면 줄이기** — 한도를 넘을 것 같으면 오래된 도구 결과(지난 웹 화면 내용 등)를 줄여서 보냄
+5. **그래도 오류가 오면** — 늘려서 다시 요청하고, 끝까지 안 되면 원문 대신 "현재 ○○ / 필요 약 ○○ 토큰" 안내를 돌려줌
+
+도구가 없는 요청(작업 마지막의 최종 보고 등)에도 같은 처리가 적용됩니다. 짧은 요청은 본문을 전혀 바꾸지 않습니다.
+LM Studio 는 모델을 불러올 때 컨텍스트가 정해져서 요청마다 바꿀 수 없으므로, 4번(줄이기)으로만 대응합니다.
+컨텍스트를 늘리면 메모리를 더 씁니다. 메모리가 적은 PC 는 `maxNumCtx` 를 줄이세요.
+
+## 문제 해결
+| 증상 | 확인 |
+|---|---|
+| OPCT 에 "실행 가능한 AI 모델(CLI)이 아직 준비되지 않았습니다" | 어댑터가 꺼져 있으면 OPCT 가 Ollama 를 찾지 못합니다. `doctor` 를 실행해 보세요. 설치를 다시 실행하면 켜집니다 |
+| `prompt is longer than the context length` | 0.2.0 부터 자동 처리됩니다. 계속되면 `doctor` 의 최근 오류와 `maxNumCtx` 를 확인하세요 |
+| 설치·업데이트 뒤에도 그대로 | OPCT 앱을 **완전히 종료**(트레이 아이콘까지)한 뒤 다시 켰는지 확인하세요 |
+| 어댑터를 빼고 원래대로 | `uninstall` 실행 후 OPCT 다시 켜기 |
 
 ## 설정
 환경 변수 > `~/.opct-tool-adapter/config.json` > 기본값 순서로 적용됩니다.

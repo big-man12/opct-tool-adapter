@@ -5,8 +5,9 @@
 //   adapter status                                                                  상태 보기
 //   adapter check  [--models a,b] [--direct]                                        모델별 도구 호출 점검
 //   adapter bench  --model <이름>                                                    어댑터 거치는 시간 측정
-//   adapter install [--no-link]                                                     자동 시작 + OPCT 연결
+//   adapter install [--no-link]                                                     자동 시작 + OPCT 연결 (업데이트 때도 다시 실행)
 //   adapter uninstall                                                               되돌리기
+//   adapter doctor                                                                  어댑터·모델 서버·OPCT 연결 진단
 import { createAdapterServer } from '../src/server.mjs';
 import { VERSION } from '../src/config.mjs';
 
@@ -33,7 +34,9 @@ async function main() {
   check      설치된 모델의 도구 호출 점검 (--models a,b  --direct: 어댑터 없이 비교)
   bench      어댑터를 거칠 때 늘어나는 시간 측정 (--model 이름)
   install    로그인 때 자동 시작 + OPCT 가 어댑터를 거치게 설정 (--no-link: OPCT 설정은 안 함)
-  uninstall  위 설정 되돌리기`);
+             이미 켜져 있으면 새 코드로 다시 켬 → 업데이트할 때도 이 명령
+  uninstall  위 설정 되돌리기
+  doctor     어댑터·모델 서버·OPCT 연결 상태 진단과 해결 방법`);
     return;
   }
   if (cmd === 'start') {
@@ -42,6 +45,8 @@ async function main() {
     if (typeof flag('upstream') === 'string') overrides.upstream = flag('upstream');
     if (flag('lmstudio')) { overrides.upstreamKind = 'lmstudio'; if (!overrides.upstream) overrides.upstream = 'http://127.0.0.1:1234'; }
     if (typeof flag('mode') === 'string') overrides.mode = flag('mode');
+    let shutdown = () => {};
+    overrides.onShutdown = () => shutdown();
     const { server, cfg, profiles } = createAdapterServer(overrides);
     server.on('error', (err) => {
       if (err.code === 'EADDRINUSE') console.error(`${cfg.port} 번 포트를 이미 쓰고 있습니다. 어댑터가 이미 켜져 있거나 다른 프로그램이 쓰는 중입니다. (--port 로 바꿀 수 있음)`);
@@ -59,7 +64,7 @@ async function main() {
         relinkOpctOnStart(cfg.port);
       }
     });
-    const shutdown = () => { profiles.flush(); server.close(); process.exit(0); };
+    shutdown = () => { profiles.flush(); server.close(); process.exit(0); };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
     return;
@@ -85,10 +90,12 @@ async function main() {
     process.exitCode = cmd === 'check' ? await runCheck(argv) : await runBench(argv);
     return;
   }
-  if (cmd === 'install' || cmd === 'uninstall') {
+  if (cmd === 'install' || cmd === 'uninstall' || cmd === 'doctor') {
     const svc = await import('../src/service.mjs');
-    if (cmd === 'install') svc.install({ port: Number(flag('port')) || 11435, linkOpct: !flag('no-link') });
-    else svc.uninstall();
+    const port = Number(flag('port')) || Number(process.env.ADAPTER_PORT) || 11435;
+    if (cmd === 'install') await svc.install({ port, linkOpct: !flag('no-link') });
+    else if (cmd === 'uninstall') await svc.uninstall({ port });
+    else process.exitCode = await svc.doctor({ port });
     return;
   }
   console.error(`알 수 없는 명령: ${cmd} (adapter help 참고)`);

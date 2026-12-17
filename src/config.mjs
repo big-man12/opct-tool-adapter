@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 
 export function dataDir() {
   return process.env.ADAPTER_HOME || path.join(os.homedir(), '.opct-tool-adapter');

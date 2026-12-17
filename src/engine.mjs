@@ -10,7 +10,8 @@
 import { buildActionSchema } from './core/tool-schema.mjs';
 import { parseActionReply, stripThinking } from './core/parse.mjs';
 import { validateToolArgs } from './core/validate.mjs';
-import { toJsonModeMessages, toOllamaNativeMessages, toOpenAINativeMessages } from './core/messages.mjs';
+import { toJsonModeMessages, toOllamaNativeMessages, toOpenAINativeMessages, compactToolResults } from './core/messages.mjs';
+import { payloadChars } from './backend/ollama.mjs';
 import { looksLikeUnfinishedIntent, countRecentSameCalls, isToolUnsupportedError, isSchemaRejected } from './core/guards.mjs';
 
 function newCallId() {
@@ -35,7 +36,37 @@ function nativeToolsFor(tools) {
  * @param {object[]} p.tools     정리된 도구 (core/tool-schema.normalizeTools)
  * @returns {Promise<{content:string, toolCalls:{id,name,arguments}[], stats:object, info:object}>}
  */
-export async function runToolChat({ cfg, profiles, backend, model, messages, tools, options = {}, think, keepAlive, signal, log = () => {} }) {
+export async function runToolChat(params) {
+  const { backend, model, tools, options = {}, log = () => {} } = params;
+  let { messages } = params;
+  // 보내기 전: 모델별 컨텍스트 계획 → 한도를 넘을 것 같으면 오래된 도구 결과를 미리 줄임
+  if (backend.planContext) {
+    const extraForGuide = 2500; // 도구 안내문·양식 몫
+    let plan = await backend.planContext(model, payloadChars(messages, tools) + extraForGuide, options);
+    for (const level of [{ keepLast: 4000, others: 400 }, { keepLast: 1500, others: 150 }]) {
+      if (!plan.overflow) break;
+      const c = compactToolResults(messages, level);
+      if (!c.saved) break;
+      messages = c.messages;
+      log(`${model}: 질문 약 ${plan.estTokens.toLocaleString()} 토큰이 한도 ${plan.cap.toLocaleString()} 를 넘어 오래된 도구 결과를 줄임 (${Math.round(c.saved / 1000)}천자)`);
+      plan = await backend.planContext(model, payloadChars(messages, tools) + extraForGuide, options);
+    }
+  }
+  try {
+    return await runOnce({ ...params, messages });
+  } catch (err) {
+    // 늘릴 수 있는 만큼 늘려도 모자람 (또는 LM Studio 처럼 요청마다 늘릴 수 없는 서버) → 줄여서 한 번 더
+    if (err?.code !== 'E_CONTEXT_FULL') throw err;
+    const c = compactToolResults(messages, { keepLast: 1500, others: 150 });
+    if (!c.saved) throw err;
+    log(`${model}: 컨텍스트 한도에서도 모자라 오래된 도구 결과를 줄이고 다시 요청 (${Math.round(c.saved / 1000)}천자)`);
+    const r = await runOnce({ ...params, messages: c.messages });
+    r.info.fixes.unshift('컨텍스트 부족 → 오래된 도구 결과 압축');
+    return r;
+  }
+}
+
+async function runOnce({ cfg, profiles, backend, model, messages, tools, options = {}, think, keepAlive, signal, log = () => {} }) {
   const info = { mode: profiles.decideMode(model, cfg), calls: 0, retries: 0, fixes: [], upstreamMs: 0 };
   const stats = {};
   const call = async (args) => {
@@ -72,6 +103,10 @@ export async function runToolChat({ cfg, profiles, backend, model, messages, too
         if (rec.kind === 'tool') {
           calls = [{ name: rec.name, arguments: rec.arguments }];
           info.fixes.push('본문 속 도구 호출 인식');
+        } else if (rec.kind === 'final' && rec.answer && /"action"\s*:\s*"final_answer"/.test(r.content)) {
+          // 기본 방식인데도 {"action":"final_answer",...} 양식으로 답한 경우: 답 글만 꺼내서 돌려줌
+          info.fixes.push('JSON 양식 답에서 글만 꺼냄');
+          return done(rec.answer, []);
         }
       }
       if (calls.length) {

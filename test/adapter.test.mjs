@@ -6,13 +6,21 @@ import { createAdapterServer } from '../src/server.mjs';
 
 // ── 가짜 Ollama / LM Studio ─────────────────────────────────────────────
 // script(body, req) → { status, json } | { status, text } | { stream: [lines], delayMs } | { content, tool_calls, delayMs }
-async function fakeUpstream(script) {
+async function fakeUpstream(script, { showCtx = 131072 } = {}) {
   const calls = [];
+  const shows = [];
   const server = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', async () => {
       const body = raw ? JSON.parse(raw) : null;
+      if (req.url === '/api/show') {
+        // 모델 정보: 최대 컨텍스트 (어댑터가 처음 보는 모델마다 한 번 물어봄)
+        shows.push(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ model_info: showCtx ? { 'general.architecture': 'x', 'x.context_length': showCtx } : {} }));
+        return;
+      }
       calls.push({ path: req.url, body });
       const r = await script(body, req, calls.length);
       if (r.delayMs) await new Promise((ok) => setTimeout(ok, r.delayMs));
@@ -24,7 +32,7 @@ async function fakeUpstream(script) {
       if (r.json) { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(r.json)); return; }
       // /api/chat 응답
       const message = { role: 'assistant', content: r.content || '', ...(r.tool_calls ? { tool_calls: r.tool_calls } : {}) };
-      const stats = { total_duration: 2e9, prompt_eval_count: 500, prompt_eval_duration: 1e9, eval_count: 30, eval_duration: 1e9 };
+      const stats = { total_duration: 2e9, prompt_eval_count: r.promptTokens || 500, prompt_eval_duration: 1e9, eval_count: 30, eval_duration: 1e9 };
       if (body?.stream) {
         res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
         const text = message.content;
@@ -38,7 +46,7 @@ async function fakeUpstream(script) {
     });
   });
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
-  return { url: `http://127.0.0.1:${server.address().port}`, calls, close: () => new Promise((ok) => { server.closeAllConnections?.(); server.close(ok); }) };
+  return { url: `http://127.0.0.1:${server.address().port}`, calls, shows, close: () => new Promise((ok) => { server.closeAllConnections?.(); server.close(ok); }) };
 }
 
 async function startAdapter(upstream, extra = {}) {
@@ -60,8 +68,8 @@ const TOOLS = [
 const USER = [{ role: 'user', content: 'a.txt 읽어 줘' }];
 const lastUserText = (body) => String(body.messages[body.messages.length - 1]?.content || '');
 
-async function withPair(script, fn, extra) {
-  const up = await fakeUpstream(script);
+async function withPair(script, fn, extra, upOpts) {
+  const up = await fakeUpstream(script, upOpts);
   const ad = await startAdapter(up.url, extra);
   try { await fn(ad, up); } finally { await ad.close(); await up.close(); }
 }
@@ -240,4 +248,97 @@ test('모델 서버가 꺼져 있으면 이유를 알려 줌', async () => {
     assert.ok(r.status >= 500);
     assert.match(r.json.error, /ECONNREFUSED|연결/);
   } finally { await ad.close(); }
+});
+
+// ── 컨텍스트 자동 처리 (모델마다 한도가 다름) ─────────────────────────────
+// 가짜 Ollama 의 컨텍스트 규칙: 대화 글자 수 ÷ 2.5 가 num_ctx(없으면 4096)를 넘으면 400
+const CTX_ERR = '{"error":"the prompt is longer than the context length currently available to the model"}';
+const tokensOf = (body) => Math.ceil(JSON.stringify(body.messages || []).length / 2.5);
+const overCtx = (body) => tokensOf(body) > (body.options?.num_ctx || 4096);
+
+test('컨텍스트: 보내기 전에 필요한 크기를 계산해 처음부터 맞춰 요청 (실패 없이)', async () => {
+  const big = '가'.repeat(30000);
+  await withPair((body) => {
+    if (overCtx(body)) return { status: 400, text: CTX_ERR };
+    return { content: '{"action":"call_tool","tool":"write_file","arguments":{"file_path":"b.txt","content":"x"}}' };
+  }, async (ad, up) => {
+    const msgs = [...USER, { role: 'assistant', content: '', tool_calls: [{ function: { name: 'read_file', arguments: { file_path: 'a.txt' } } }] }, { role: 'tool', tool_name: 'read_file', content: big }];
+    const r = await post(`${ad.url}/api/chat`, { model: 'gemma3:12b', messages: msgs, tools: TOOLS, stream: false });
+    assert.equal(r.json.message.tool_calls[0].function.name, 'write_file');
+    assert.equal(up.calls.length, 1, '실패 후 재요청이 아니라 한 번에 성공');
+    assert.ok(up.calls[0].body.options.num_ctx >= 16384);
+    assert.equal(up.shows.length, 1, '모델 정보는 한 번만 물어봄');
+  });
+});
+
+test('컨텍스트: 모델 한도(예: 8k)를 넘으면 오래된 도구 결과를 미리 줄여서 보냄', async () => {
+  const huge = 'x'.repeat(60000);
+  await withPair((body) => {
+    if (overCtx(body)) return { status: 400, text: CTX_ERR };
+    return { content: '{"action":"final_answer","answer":"요약 완료"}' };
+  }, async (ad, up) => {
+    const step = (n) => [{ role: 'assistant', content: '', tool_calls: [{ function: { name: 'read_file', arguments: { file_path: `${n}.txt` } } }] }, { role: 'tool', tool_name: 'read_file', content: huge }];
+    const r = await post(`${ad.url}/api/chat`, { model: 'small-ctx', messages: [...USER, ...step(1), ...step(2)], tools: TOOLS, stream: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.message.content, '요약 완료');
+    const sent = JSON.stringify(up.calls.at(-1).body.messages);
+    assert.ok(sent.length < 20000, `줄인 뒤 보낸 크기: ${sent.length}`);
+    assert.ok(up.calls.at(-1).body.options.num_ctx <= 8192, '모델 한도를 넘지 않음');
+  }, {}, { showCtx: 8192 });
+});
+
+test('컨텍스트: 도구 없는 요청(최종 보고 등)도 필요하면 크기를 맞춰 보냄', async () => {
+  await withPair((body) => (overCtx(body) ? { status: 400, text: CTX_ERR } : { content: '보고서' }), async (ad, up) => {
+    const msgs = [{ role: 'user', content: '나'.repeat(25000) }];
+    const r = await post(`${ad.url}/api/chat`, { model: 'gemma4:26b', messages: msgs, stream: false });
+    assert.equal(r.json.message.content, '보고서');
+    assert.ok(up.calls[0].body.options.num_ctx >= 16384);
+  });
+});
+
+test('컨텍스트: 도구 없는 요청이 짧으면 본문을 전혀 바꾸지 않음', async () => {
+  await withPair(() => ({ content: 'ok' }), async (ad, up) => {
+    const body = { model: 'gemma4:26b', messages: [{ role: 'user', content: '안녕' }], stream: false };
+    await post(`${ad.url}/api/chat`, body);
+    assert.deepEqual(up.calls[0].body, body);
+  });
+});
+
+test('컨텍스트: 도구 없는 요청이 컨텍스트 오류를 받으면 늘려서 다시 요청', async () => {
+  let n = 0;
+  await withPair((body) => {
+    n += 1;
+    if (n === 1) return { status: 400, text: CTX_ERR }; // 서버 기본값이 예상보다 작은 경우
+    return { content: '다시 성공' };
+  }, async (ad, up) => {
+    const r = await post(`${ad.url}/api/chat`, { model: 'm', messages: [{ role: 'user', content: '짧음' }], stream: false });
+    assert.equal(r.json.message.content, '다시 성공');
+    assert.ok(up.calls[1].body.options.num_ctx >= 16384);
+  });
+});
+
+test('모델별 글자당 토큰 비율을 실제 토큰 수로 배움', async () => {
+  // 실제 토큰 수를 "글자 수 ÷ 1.5" 로 돌려주는 모델 (한글을 잘게 자르는 모델 흉내)
+  const up = await fakeUpstream((body) => ({ content: '{"action":"final_answer","answer":"ok"}', promptTokens: Math.ceil((JSON.stringify(body.messages).length + (body.tools ? JSON.stringify(body.tools).length : 0)) / 1.5) }));
+  const ad = await startAdapter(up.url);
+  try {
+    const content = '다'.repeat(3000);
+    await post(`${ad.url}/api/chat`, { model: 'ratio-model', messages: [{ role: 'user', content }], tools: TOOLS, stream: false });
+    const st = await (await fetch(`${ad.url}/adapter/status`)).json();
+    const prof = st.models['ratio-model'];
+    assert.equal(prof.maxCtx, 131072, '모델 최대 컨텍스트를 기억');
+    assert.ok(prof.charsPerToken > 1.3 && prof.charsPerToken < 1.7, `배운 비율: ${prof.charsPerToken}`);
+  } finally { await ad.close(); await up.close(); }
+});
+
+test('끄기 요청(/adapter/shutdown)은 같은 컴퓨터에서만, 등록된 처리기를 부름', async () => {
+  const up = await fakeUpstream(() => ({ content: 'ok' }));
+  let called = false;
+  const ad = await startAdapter(up.url, { onShutdown: () => { called = true; } });
+  try {
+    const r = await fetch(`${ad.url}/adapter/shutdown`, { method: 'POST' });
+    assert.equal(r.status, 200);
+    await new Promise((ok) => setTimeout(ok, 200));
+    assert.equal(called, true);
+  } finally { await ad.close(); await up.close(); }
 });

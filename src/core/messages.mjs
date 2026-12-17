@@ -106,3 +106,24 @@ export function toJsonModeMessages(messages = [], tools = [], { includeToolGuide
   if (guide && !guideAdded) out.unshift({ role: 'system', content: guide.trim() });
   return out;
 }
+
+/**
+ * 컨텍스트가 모자랄 때: 오래된 도구 결과를 줄인 새 대화 기록을 돌려줌 (원본은 그대로)
+ *  - 마지막 도구 결과는 keepLast 자까지, 그 앞의 도구 결과는 others 자까지
+ * 공통 형식과 Ollama 형식 모두에 쓸 수 있음 (role/content 만 봄)
+ */
+export function compactToolResults(messages = [], { keepLast = 4000, others = 400 } = {}) {
+  const toolIdx = [];
+  messages.forEach((m, i) => { if (m?.role === 'tool') toolIdx.push(i); });
+  const lastIdx = toolIdx[toolIdx.length - 1];
+  let saved = 0;
+  const out = messages.map((m, i) => {
+    if (m?.role !== 'tool') return m;
+    const limit = i === lastIdx ? keepLast : others;
+    const text = String(m.content || '');
+    if (text.length <= limit) return m;
+    saved += text.length - limit;
+    return { ...m, content: `${text.slice(0, limit)}\n... [context limit: older tool output shortened by the adapter]` };
+  });
+  return { messages: out, saved };
+}

@@ -14,7 +14,9 @@ import { createOllamaBackend } from './backend/ollama.mjs';
 import { createLmStudioBackend } from './backend/lmstudio.mjs';
 import { openRequest, UpstreamError } from './backend/http.mjs';
 import { normalizeTools } from './core/tool-schema.mjs';
-import { normalizeMessages } from './core/messages.mjs';
+import { normalizeMessages, compactToolResults } from './core/messages.mjs';
+import { isContextLengthError } from './core/guards.mjs';
+import { payloadChars } from './backend/ollama.mjs';
 import { runToolChat } from './engine.mjs';
 
 const HOP_HEADERS = new Set(['connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-connection', 'te', 'trailer', 'host', 'content-length']);
@@ -72,6 +74,69 @@ export function createAdapterServer(overrides = {}) {
       } else {
         res.destroy();
       }
+    }
+  }
+
+  // ── 도구 없는 Ollama 대화: 평소엔 그대로 전달, 컨텍스트가 모자랄 때만 num_ctx·압축을 적용 ────────
+  async function handlePlainChat(req, res, bodyBuf, body) {
+    counters.passthrough += 1;
+    const model = String(body.model || '');
+    const ctrl = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) ctrl.abort(); });
+    let b = body;
+    let changed = false;
+    const chars = payloadChars(body.messages, null);
+    let plan = await backend.planContext(model, chars, body.options || {});
+    for (const level of [{ keepLast: 4000, others: 400 }, { keepLast: 1500, others: 150 }]) {
+      if (!plan.overflow) break;
+      const c = compactToolResults(b.messages || [], level);
+      if (!c.saved) break;
+      b = { ...b, messages: c.messages };
+      changed = true;
+      log(`${model}: (도구 없는 요청) 한도를 넘어 오래된 도구 결과를 줄임 (${Math.round(c.saved / 1000)}천자)`);
+      plan = await backend.planContext(model, payloadChars(b.messages, null), b.options || {});
+    }
+    if (plan.numCtx && !(b.options && b.options.num_ctx)) {
+      b = { ...b, options: { ...(b.options || {}), num_ctx: plan.numCtx } };
+      changed = true;
+    }
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const buf = changed ? Buffer.from(JSON.stringify(b)) : bodyBuf;
+      const up = await openRequest(`${cfg.upstream}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': buf.length },
+        body: buf,
+        signal: ctrl.signal,
+      });
+      if (up.status === 400 || up.status === 500) {
+        let text = '';
+        for await (const c of up.res) text += c;
+        if (isContextLengthError({ status: up.status, bodyText: text })) {
+          const cur = Number(b.options?.num_ctx) || 0;
+          const next = await backend.growContext(model, payloadChars(b.messages, null), cur);
+          if (next) {
+            b = { ...b, options: { ...(b.options || {}), num_ctx: next } };
+            changed = true;
+            continue;
+          }
+          const c = compactToolResults(b.messages || [], { keepLast: 1500, others: 150 });
+          if (c.saved && attempt < 3) {
+            b = { ...b, messages: c.messages };
+            changed = true;
+            log(`${model}: (도구 없는 요청) 컨텍스트 한도에서도 모자라 오래된 도구 결과를 줄이고 다시 요청`);
+            continue;
+          }
+          text = JSON.stringify({ error: `컨텍스트(모델이 한 번에 읽을 수 있는 길이)가 부족합니다 — 현재 ${cur || '서버 기본값'} 토큰, 질문 약 ${plan.estTokens.toLocaleString()} 토큰. Ollama 의 Context length 를 늘리거나 더 긴 컨텍스트를 지원하는 모델을 쓰세요. (원문: ${text.slice(0, 200)})` });
+        }
+        res.writeHead(up.status, { 'Content-Type': 'application/json' });
+        res.end(text);
+        return;
+      }
+      const outHeaders = {};
+      for (const [k, v] of Object.entries(up.headers)) if (!HOP_HEADERS.has(k.toLowerCase())) outHeaders[k] = v;
+      res.writeHead(up.status, outHeaders);
+      up.res.pipe(res);
+      return;
     }
   }
 
@@ -243,6 +308,19 @@ export function createAdapterServer(overrides = {}) {
       }, null, 2));
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/adapter/shutdown') {
+      // 업데이트·제거 때 기존 어댑터를 끄는 용도. 같은 컴퓨터에서 온 요청만 받음
+      const ra = String(req.socket.remoteAddress || '');
+      if (!/^(127\.|::1$|::ffff:127\.)/.test(ra) || typeof overrides.onShutdown !== 'function') {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end('{"error":"forbidden"}');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+      setTimeout(() => overrides.onShutdown(), 100);
+      return;
+    }
     const bodyBuf = (req.method === 'POST' || req.method === 'PUT') ? await readBody(req) : null;
     const isChat = req.method === 'POST' && (url.pathname === '/api/chat' || url.pathname === '/v1/chat/completions');
     if (isChat) {
@@ -250,6 +328,15 @@ export function createAdapterServer(overrides = {}) {
       try { body = JSON.parse(bodyBuf.toString('utf8')); } catch { body = null; }
       if (body && Array.isArray(body.tools) && body.tools.length > 0) {
         return handleToolChat(req, res, bodyBuf, body, url.pathname === '/api/chat' ? 'ollama' : 'openai');
+      }
+      if (body && url.pathname === '/api/chat' && backend.planContext && Array.isArray(body.messages)) {
+        try {
+          return await handlePlainChat(req, res, bodyBuf, body);
+        } catch (err) {
+          if (res.headersSent) { res.destroy(); return; }
+          log(`⚠️ 도구 없는 요청 처리 중 오류 → 그대로 전달: ${err?.message || err}`);
+          // 아래에서 그대로 전달
+        }
       }
     }
     return passthrough(req, res, bodyBuf);

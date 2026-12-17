@@ -1,6 +1,6 @@
 {
   "name": "opct-tool-adapter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local LLM tool-calling adapter: makes any Ollama / LM Studio model look like it supports tool calling (OPCT, n8n, Continue ...)",
   "type": "module",
   "bin": {

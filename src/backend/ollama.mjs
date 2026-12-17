@@ -1,15 +1,32 @@
 // Ollama /api/chat 백엔드
 //  - 항상 스트리밍으로 받아서 모음 (긴 응답도 끊기지 않게, 멈춤 감지 가능)
-//  - "컨텍스트 부족" 오류면 num_ctx 를 늘려 다시 요청하고 모델별로 기억
+//  - 컨텍스트 자동 처리 (모델마다 다름):
+//      1) 모델이 원래 읽을 수 있는 최대 길이를 /api/show 로 알아내 기억
+//      2) 모델별 "글자당 토큰" 비율을 실제 응답의 토큰 수로 배워 둠
+//      3) 보내기 전에 필요한 토큰 수를 예측해 num_ctx 를 정함 (모델 한도 · 설정 한도 안에서, 늘리기만 함)
+//      4) 그래도 "컨텍스트 부족" 오류가 오면 늘려서 다시 요청
 //  - think 옵션을 거부하는 모델이면 빼고 다시 요청
 import { postJson } from './http.mjs';
 import { isContextLengthError, isThinkRejected } from '../core/guards.mjs';
 
-/** 요청 글자 수로 필요한 컨텍스트를 어림 (한글·JSON 은 대략 2.5자 ≈ 1토큰) + 답 쓸 자리 */
-export function estimateNeededCtx(payloadChars, current, maxCtx) {
-  const est = Math.ceil((Number(payloadChars) || 0) / 2.5 * 1.2) + 2048;
+export const OLLAMA_SMALL_DEFAULT_CTX = 4096; // GPU 메모리가 적은 PC 에서 Ollama 가 기본으로 여는 길이
+const DEFAULT_CHARS_PER_TOKEN = 2.5; // 한글·JSON 섞인 글의 보수적인 어림값
+const CTX_STEP = 8192;
+
+function roundUp(n, step) {
+  return Math.ceil(n / step) * step;
+}
+
+/** 보낼 내용의 글자 수 (토큰 예측용: 대화 + 도구 정의) */
+export function payloadChars(messages, tools) {
+  return JSON.stringify(messages || []).length + (tools && tools.length ? JSON.stringify(tools).length : 0);
+}
+
+/** (예전 방식 호환) 글자 수로 필요한 컨텍스트 어림 */
+export function estimateNeededCtx(chars, current, maxCtx, charsPerToken = DEFAULT_CHARS_PER_TOKEN) {
+  const est = Math.ceil((Number(chars) || 0) / charsPerToken * 1.2) + 2048;
   let want = Math.max(est, 16384, current ? current * 2 : 0);
-  want = Math.ceil(want / 4096) * 4096;
+  want = roundUp(want, 4096);
   return Math.min(want, maxCtx);
 }
 
@@ -27,9 +44,82 @@ function toStats(last) {
 
 export function createOllamaBackend(cfg, profiles, log = () => {}) {
   const url = `${cfg.upstream}/api/chat`;
+  const pendingInfo = new Map();
+
+  /** 모델이 원래 읽을 수 있는 최대 길이 (모르면 0). 처음 한 번만 /api/show 로 물어보고 기억 */
+  async function modelMaxCtx(model) {
+    const p = profiles.get(model);
+    if (typeof p.maxCtx === 'number') return p.maxCtx;
+    if (!pendingInfo.has(model)) {
+      pendingInfo.set(model, (async () => {
+        try {
+          const r = await postJson(`${cfg.upstream}/api/show`, { model }, { stream: false, totalTimeoutMs: 10_000 });
+          const info = r.json?.model_info || {};
+          const key = Object.keys(info).find((k) => /\.context_length$/.test(k));
+          const max = key ? Number(info[key]) || 0 : 0;
+          profiles.update(model, { maxCtx: max });
+          if (max) log(`${model}: 모델 최대 컨텍스트 ${max.toLocaleString()} 토큰 확인`);
+          return max;
+        } catch {
+          profiles.update(model, { maxCtx: 0 });
+          return 0;
+        } finally {
+          pendingInfo.delete(model);
+        }
+      })());
+    }
+    return pendingInfo.get(model);
+  }
+
+  /**
+   * 보내기 전 계획: 필요한 토큰 수를 예측해 쓸 num_ctx 와, 한도를 넘어 줄여야 하는지 알려 줌
+   * @returns {{numCtx:number, cap:number, estTokens:number, overflow:boolean}}
+   */
+  async function planContext(model, chars, options = {}) {
+    if (cfg.numCtx) return { numCtx: cfg.numCtx, cap: cfg.numCtx, estTokens: 0, overflow: false };
+    const p = profiles.get(model);
+    const ratio = p.charsPerToken || DEFAULT_CHARS_PER_TOKEN;
+    const reserve = Number(options?.num_predict) > 0 ? Number(options.num_predict) : 2048; // 답 쓸 자리
+    const estTokens = Math.ceil(chars / ratio) + reserve;
+    const modelMax = await modelMaxCtx(model);
+    const cap = Math.max(OLLAMA_SMALL_DEFAULT_CTX, Math.min(modelMax || Infinity, cfg.maxNumCtx));
+    const current = Number(options?.num_ctx) || p.numCtx || 0;
+    let numCtx = current;
+    if (estTokens > Math.max(current, OLLAMA_SMALL_DEFAULT_CTX)) {
+      numCtx = Math.min(roundUp(estTokens * 1.1, CTX_STEP), cap);
+      if (numCtx > (p.numCtx || 0)) {
+        profiles.update(model, { numCtx });
+        log(`${model}: 질문 약 ${estTokens.toLocaleString()} 토큰 예상 → 컨텍스트 ${numCtx.toLocaleString()} 로 미리 맞춤`);
+      }
+    }
+    return { numCtx, cap, estTokens, overflow: estTokens > cap };
+  }
+
+  /** 실제 토큰 수로 모델별 글자당 토큰 비율을 배움 (캐시로 일부만 센 경우는 제외) */
+  function learnRatio(model, chars, promptTokens) {
+    if (!chars || !promptTokens || promptTokens < 200) return;
+    const p = profiles.get(model);
+    const prev = p.charsPerToken || DEFAULT_CHARS_PER_TOKEN;
+    if (promptTokens < (chars / prev) * 0.5) return; // 앞부분 재사용으로 일부만 센 것 → 비율 계산에 안 씀
+    const r = Math.max(0.8, Math.min(5, chars / promptTokens));
+    // 보수적으로: 토큰이 더 많이 나오는 쪽(작은 비율)에 가깝게
+    const next = Math.round((p.charsPerToken ? Math.min(p.charsPerToken, (p.charsPerToken * 3 + r) / 4) : r) * 100) / 100;
+    if (next !== p.charsPerToken) profiles.update(model, { charsPerToken: next });
+  }
+
+  /** 컨텍스트 오류 뒤 한 단계 늘리기 (늘릴 수 없으면 0) */
+  async function growContext(model, chars, current) {
+    const modelMax = await modelMaxCtx(model);
+    const cap = Math.min(modelMax || Infinity, cfg.maxNumCtx);
+    const ratio = profiles.get(model).charsPerToken || DEFAULT_CHARS_PER_TOKEN;
+    const next = Math.min(Math.max(estimateNeededCtx(chars, current, cap, ratio), current ? current * 2 : 0), cap);
+    if (next <= current) return 0;
+    profiles.update(model, { numCtx: next });
+    log(`${model}: 컨텍스트 부족 → ${next.toLocaleString()} 로 늘려 다시 요청 (메모리를 더 씀)`);
+    return next;
+  }
 
   async function chat({ model, messages, tools = null, format = null, options = {}, think, keepAlive, signal }) {
-    const prof = profiles.get(model);
     const body = {
       model,
       messages,
@@ -40,8 +130,9 @@ export function createOllamaBackend(cfg, profiles, log = () => {}) {
       ...(think !== undefined ? { think } : {}),
       ...(keepAlive !== undefined ? { keep_alive: keepAlive } : {}),
     };
-    const ctx = cfg.numCtx || prof.numCtx || 0;
-    if (ctx && !body.options.num_ctx) body.options.num_ctx = ctx;
+    const chars = payloadChars(messages, tools);
+    const plan = await planContext(model, chars, body.options);
+    if (plan.numCtx && !body.options.num_ctx) body.options.num_ctx = plan.numCtx;
 
     for (let attempt = 0; attempt < 6; attempt++) {
       let content = '';
@@ -62,15 +153,18 @@ export function createOllamaBackend(cfg, profiles, log = () => {}) {
             last = o;
           },
         });
+        const stats = toStats(last);
+        learnRatio(model, chars, stats.prompt_eval_count);
         return {
           content,
           thinking,
           toolCalls: toolCalls
             .filter((tc) => tc && (tc.function?.name || tc.name))
             .map((tc) => ({ name: String(tc.function?.name || tc.name), arguments: parseArgs(tc.function?.arguments ?? tc.arguments) })),
-          stats: toStats(last),
+          stats,
           upstreamMs: r.totalMs,
           firstMs: r.firstMs,
+          numCtx: Number(body.options.num_ctx) || 0,
         };
       } catch (err) {
         if (isThinkRejected(err) && 'think' in body) {
@@ -78,12 +172,9 @@ export function createOllamaBackend(cfg, profiles, log = () => {}) {
           continue;
         }
         if (isContextLengthError(err) && !cfg.numCtx) {
-          const cur = Number(body.options.num_ctx) || 0;
-          const next = estimateNeededCtx(JSON.stringify(body).length, cur, cfg.maxNumCtx);
-          if (next > cur) {
+          const next = await growContext(model, chars, Number(body.options.num_ctx) || 0);
+          if (next) {
             body.options.num_ctx = next;
-            profiles.update(model, { numCtx: next });
-            log(`컨텍스트 부족 → num_ctx ${next.toLocaleString()} 로 늘려 다시 요청 (메모리를 더 씀)`);
             continue;
           }
           err.code = 'E_CONTEXT_FULL';
@@ -94,7 +185,7 @@ export function createOllamaBackend(cfg, profiles, log = () => {}) {
     throw new Error('Ollama 재시도 한도를 넘었습니다.');
   }
 
-  return { kind: 'ollama', chat };
+  return { kind: 'ollama', chat, planContext, growContext, learnRatio, modelMaxCtx };
 }
 
 function parseArgs(raw) {
