@@ -6,7 +6,7 @@
 //      3) 보내기 전에 필요한 토큰 수를 예측해 num_ctx 를 정함 (모델 한도 · 설정 한도 안에서, 늘리기만 함)
 //      4) 그래도 "컨텍스트 부족" 오류가 오면 늘려서 다시 요청
 //  - think 옵션을 거부하는 모델이면 빼고 다시 요청
-import { postJson } from './http.mjs';
+import { postJson, openRequest, UpstreamError } from './http.mjs';
 import { isContextLengthError, isThinkRejected } from '../core/guards.mjs';
 
 export const OLLAMA_SMALL_DEFAULT_CTX = 4096; // GPU 메모리가 적은 PC 에서 Ollama 가 기본으로 여는 길이
@@ -45,6 +45,25 @@ function toStats(last) {
 export function createOllamaBackend(cfg, profiles, log = () => {}) {
   const url = `${cfg.upstream}/api/chat`;
   const pendingInfo = new Map();
+
+  /** 모델이 GPU 에 다 안 들어가 일부가 CPU 에서 도는지 (/api/ps). 0~100 (%), 모르면 null */
+  async function checkOffload(model) {
+    try {
+      const { status, res } = await openRequest(`${cfg.upstream}/api/ps`, { method: 'GET' });
+      let text = '';
+      for await (const c of res) text += c;
+      if (status !== 200) return null;
+      const m = (JSON.parse(text).models || []).find((x) => x.name === model || x.model === model);
+      if (!m || !m.size) return null;
+      const pct = Math.max(0, Math.round((1 - Number(m.size_vram || 0) / Number(m.size)) * 100));
+      const prev = profiles.get(model).cpuOffloadPct;
+      profiles.update(model, { cpuOffloadPct: pct, ctxLoaded: Number(m.context_length) || undefined });
+      if (pct >= 10 && prev !== pct) log(`⚠️ ${model}: 모델의 약 ${pct}% 가 CPU 에서 돌고 있어 느립니다 (GPU 메모리 부족). 더 작은 모델이나 더 작은 컨텍스트를 권장합니다.`);
+      return pct;
+    } catch {
+      return null;
+    }
+  }
 
   /** 모델이 원래 읽을 수 있는 최대 길이 (모르면 0). 처음 한 번만 /api/show 로 물어보고 기억 */
   async function modelMaxCtx(model) {
@@ -119,7 +138,7 @@ export function createOllamaBackend(cfg, profiles, log = () => {}) {
     return next;
   }
 
-  async function chat({ model, messages, tools = null, format = null, options = {}, think, keepAlive, signal }) {
+  async function chat({ model, messages, tools = null, format = null, options = {}, think, keepAlive, signal, timeLimitMs = 0 }) {
     const body = {
       model,
       messages,
@@ -142,8 +161,9 @@ export function createOllamaBackend(cfg, profiles, log = () => {}) {
       try {
         const r = await postJson(url, body, {
           stream: true,
-          firstTokenTimeoutMs: cfg.firstTokenTimeoutMs,
+          firstTokenTimeoutMs: timeLimitMs ? Math.min(cfg.firstTokenTimeoutMs, timeLimitMs) : cfg.firstTokenTimeoutMs,
           idleTimeoutMs: cfg.idleTimeoutMs,
+          ...(timeLimitMs ? { totalTimeoutMs: timeLimitMs } : {}),
           signal,
           onLine: (o) => {
             const m = o.message || {};
@@ -155,6 +175,7 @@ export function createOllamaBackend(cfg, profiles, log = () => {}) {
         });
         const stats = toStats(last);
         learnRatio(model, chars, stats.prompt_eval_count);
+        if (r.totalMs > 20_000) checkOffload(model); // 느리면 CPU 로 넘어갔는지 확인 (기다리지 않음)
         return {
           content,
           thinking,
@@ -179,13 +200,25 @@ export function createOllamaBackend(cfg, profiles, log = () => {}) {
           }
           err.code = 'E_CONTEXT_FULL';
         }
+        if (['ETIMEDOUT', 'E_FIRST_TOKEN_TIMEOUT', 'E_IDLE_TIMEOUT'].includes(err?.code)) {
+          // 시간 초과: 원인 힌트를 붙여서 돌려줌
+          const pct = await checkOffload(model);
+          const ctx = Number(body.options.num_ctx) || 0;
+          const why = [];
+          if (pct != null && pct >= 10) why.push(`모델의 약 ${pct}% 가 CPU 에서 돌고 있음 (GPU 메모리 부족 → 더 작은 모델 권장)`);
+          if (ctx >= 16384) why.push(`컨텍스트 ${ctx.toLocaleString()} 토큰으로 질문이 김 (도구 결과·웹 화면 내용이 쌓임)`);
+          const tail = why.length ? ` 원인으로 보이는 것: ${why.join(' / ')}.` : ' 이 PC 에 비해 모델이 크거나 다른 작업이 같은 모델 서버를 쓰고 있을 수 있습니다.';
+          const e2 = new UpstreamError(`${model}: ${err.message}.${tail}`, { code: err.code });
+          e2.status = 504;
+          throw e2;
+        }
         throw err;
       }
     }
     throw new Error('Ollama 재시도 한도를 넘었습니다.');
   }
 
-  return { kind: 'ollama', chat, planContext, growContext, learnRatio, modelMaxCtx };
+  return { kind: 'ollama', chat, planContext, growContext, learnRatio, modelMaxCtx, checkOffload };
 }
 
 function parseArgs(raw) {

@@ -264,6 +264,7 @@ export function createAdapterServer(overrides = {}) {
         think: flavor === 'ollama' ? body.think : undefined,
         keepAlive: flavor === 'ollama' ? body.keep_alive : undefined,
         signal: ctrl.signal,
+        deadline: cfg.clientTimeoutMs > 0 ? t0 + cfg.clientTimeoutMs : 0,
         log,
       });
     } catch (err) {
@@ -276,7 +277,7 @@ export function createAdapterServer(overrides = {}) {
         return passthrough(req, res, bodyBuf);
       }
       log(`❌ ${model} · ${err?.message || err}`);
-      record({ model, flavor, ok: false, error: String(err?.message || err) });
+      record({ model, flavor, ok: false, error: String(err?.message || err), elapsed_ms: Date.now() - t0, mode: profiles.decideMode(model, cfg), num_ctx: profiles.get(model).numCtx || 0, cpu_offload_pct: profiles.get(model).cpuOffloadPct ?? null });
       responder.failure(err);
       return;
     }

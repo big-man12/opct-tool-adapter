@@ -6,7 +6,7 @@ import { createAdapterServer } from '../src/server.mjs';
 
 // ── 가짜 Ollama / LM Studio ─────────────────────────────────────────────
 // script(body, req) → { status, json } | { status, text } | { stream: [lines], delayMs } | { content, tool_calls, delayMs }
-async function fakeUpstream(script, { showCtx = 131072 } = {}) {
+async function fakeUpstream(script, { showCtx = 131072, ps = null } = {}) {
   const calls = [];
   const shows = [];
   const server = http.createServer((req, res) => {
@@ -19,6 +19,11 @@ async function fakeUpstream(script, { showCtx = 131072 } = {}) {
         shows.push(body);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ model_info: showCtx ? { 'general.architecture': 'x', 'x.context_length': showCtx } : {} }));
+        return;
+      }
+      if (req.url === '/api/ps') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: ps ? [{ name: ps.name, model: ps.name, size: ps.size, size_vram: ps.size_vram, context_length: 8192 }] : [] }));
         return;
       }
       calls.push({ path: req.url, body });
@@ -341,4 +346,28 @@ test('끄기 요청(/adapter/shutdown)은 같은 컴퓨터에서만, 등록된 �
     await new Promise((ok) => setTimeout(ok, 200));
     assert.equal(called, true);
   } finally { await ad.close(); await up.close(); }
+});
+
+
+// ── 시간 예산: 앱(OPCT)이 기다려 주는 시간 안에 답하기 ───────────────────────
+test('시간 예산: 다시 물을 시간이 없으면 더 묻지 않고 지금 결과로 바로 답함', async () => {
+  await withPair(() => ({ tool_calls: [{ function: { name: 'read_file', arguments: {} } }], content: '파일을 읽으려 했어요', delayMs: 2000 }), async (ad, up) => {
+    const t = Date.now();
+    const r = await post(`${ad.url}/api/chat`, { model: 'slow-model', messages: USER, tools: TOOLS, stream: false });
+    assert.equal(r.status, 200);
+    assert.ok(Date.now() - t < 4500, '앱 제한 시간 안에 답함');
+    assert.equal(up.calls.length, 1, '시간이 없어 다시 묻지 않음');
+    assert.ok(r.json.adapter.fixes.some((f) => f.includes('시간 부족')));
+  }, { clientTimeoutMs: 5000 });
+});
+
+test('시간 예산: 한 번의 응답도 제한을 넘기면 원인(CPU 사용 등)을 적어 504 로 알려 줌', async () => {
+  await withPair(() => ({ content: 'late', delayMs: 8000 }), async (ad) => {
+    const t = Date.now();
+    const r = await post(`${ad.url}/api/chat`, { model: 'big-model', messages: USER, tools: TOOLS, stream: false });
+    assert.ok(Date.now() - t < 6000, `앱보다 먼저 끝냄: ${Date.now() - t}ms`);
+    assert.equal(r.status, 504);
+    assert.match(r.json.error, /big-model/);
+    assert.match(r.json.error, /CPU/);
+  }, { clientTimeoutMs: 6000 }, { ps: { name: 'big-model', size: 10e9, size_vram: 6e9 } });
 });

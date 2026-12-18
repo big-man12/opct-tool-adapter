@@ -253,11 +253,22 @@ export async function doctor({ port } = {}) {
   }
   if (reg && !st) problems.unshift('OPCT 는 어댑터를 보도록 설정되어 있는데 어댑터가 꺼져 있습니다. 이 상태에서는 OPCT 가 로컬 모델을 전혀 찾지 못해 "실행 가능한 AI 모델이 없다"고 나옵니다.');
 
-  // 5) 최근 오류
+  // 5) 모델별 상태: CPU 로 넘어간 모델, 컨텍스트
+  for (const [m, prof] of Object.entries(st?.models || {})) {
+    const bits = [];
+    if (prof.mode) bits.push(`방식 ${prof.mode === 'json' ? 'JSON' : '기본'}`);
+    if (prof.maxCtx) bits.push(`모델 한도 ${prof.maxCtx.toLocaleString()}`);
+    if (prof.numCtx) bits.push(`쓰는 컨텍스트 ${prof.numCtx.toLocaleString()}`);
+    if (prof.cpuOffloadPct != null) bits.push(`CPU 사용 ${prof.cpuOffloadPct}%`);
+    console.log(`   · ${m}: ${bits.join(' · ') || '기록 없음'}`);
+    if (prof.cpuOffloadPct >= 10) problems.push(`${m} 는 약 ${prof.cpuOffloadPct}% 가 CPU 에서 돌아 매우 느립니다 (GPU 메모리 부족). OPCT 는 한 단계를 240초까지만 기다리므로 더 작은 모델을 쓰거나, 설정의 maxNumCtx 를 줄이세요.`);
+  }
+
+  // 6) 최근 오류
   const errs = (st?.recent || []).filter((r) => !r.ok).slice(0, 3);
   if (errs.length) {
     console.log('\n최근 오류:');
-    for (const e of errs) console.log(`  - ${e.at} ${e.model}: ${String(e.error).slice(0, 160)}`);
+    for (const e of errs) console.log(`  - ${e.at} ${e.model}${e.elapsed_ms ? ` (${Math.round(e.elapsed_ms / 1000)}초)` : ''}: ${String(e.error).slice(0, 200)}`);
   }
   console.log(problems.length
     ? `\n해결할 것:\n${problems.map((x, i) => `  ${i + 1}. ${x}`).join('\n')}`

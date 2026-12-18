@@ -12,6 +12,7 @@ import { parseActionReply, stripThinking } from './core/parse.mjs';
 import { validateToolArgs } from './core/validate.mjs';
 import { toJsonModeMessages, toOllamaNativeMessages, toOpenAINativeMessages, compactToolResults } from './core/messages.mjs';
 import { payloadChars } from './backend/ollama.mjs';
+import { UpstreamError } from './backend/http.mjs';
 import { looksLikeUnfinishedIntent, countRecentSameCalls, isToolUnsupportedError, isSchemaRejected } from './core/guards.mjs';
 
 function newCallId() {
@@ -66,15 +67,30 @@ export async function runToolChat(params) {
   }
 }
 
-async function runOnce({ cfg, profiles, backend, model, messages, tools, options = {}, think, keepAlive, signal, log = () => {} }) {
+async function runOnce({ cfg, profiles, backend, model, messages, tools, options = {}, think, keepAlive, signal, deadline = 0, log = () => {} }) {
   const info = { mode: profiles.decideMode(model, cfg), calls: 0, retries: 0, fixes: [], upstreamMs: 0 };
   const stats = {};
+  // 시간 예산: 앱이 기다려 주는 시간(OPCT 240초) 안에 답을 돌려주도록
+  const remaining = () => (deadline ? deadline - Date.now() - 1500 : Infinity);
+  let lastCallMs = 0;
+  const canRetry = () => remaining() > lastCallMs * 1.2 + 3000;
   const call = async (args) => {
+    const rem = remaining();
+    if (rem < 3000) {
+      const per = lastCallMs ? ` (모델 한 번 응답 약 ${Math.round(lastCallMs / 1000)}초)` : '';
+      throw new UpstreamError(`${model}: 앱이 기다려 주는 시간이 거의 다 되어 모델에게 더 묻지 못했습니다${per}. 더 빠른 모델이나 더 짧은 작업으로 나눠 보세요.`, { status: 504, code: 'E_BUDGET' });
+    }
     info.calls += 1;
-    const r = await backend.chat({ model, options, keepAlive, signal, ...args });
+    const r = await backend.chat({ model, options, keepAlive, signal, ...(Number.isFinite(rem) ? { timeLimitMs: rem } : {}), ...args });
+    lastCallMs = r.upstreamMs || 0;
     info.upstreamMs += r.upstreamMs || 0;
     addStats(stats, r.stats);
     return r;
+  };
+  const outOfTime = (fallbackText, fallbackCalls = []) => {
+    info.fixes.push(`시간 부족 → 더 묻지 않고 지금 결과로 (모델 한 번 ${Math.round(lastCallMs / 1000)}초)`);
+    log(`${model}: 앱이 기다려 주는 시간 안에 다시 물을 수 없어 지금까지의 결과를 돌려줌`);
+    return done(fallbackText, fallbackCalls);
   };
   const done = (content, toolCalls = []) => {
     if (toolCalls.length) profiles.bump(model, info.fixes.length ? 'fixed' : 'ok');
@@ -119,6 +135,12 @@ async function runOnce({ cfg, profiles, backend, model, messages, tools, options
           if (!v.ok) { bad = v.reason; break; }
           out.push({ id: newCallId(), name: c.name, arguments: v.args });
         }
+        if (!bad && countRecentSameCalls(messages, out[0]) >= 2 && !canRetry()) {
+          return outOfTime('', out); // 다시 물을 시간이 없으면 반복이라도 그대로 돌려줌
+        }
+        if (bad && !canRetry()) {
+          return outOfTime(r.content || `(모델이 올바른 도구 호출을 만들지 못했습니다: ${bad})`);
+        }
         if (!bad && countRecentSameCalls(messages, out[0]) >= 2) {
           excluded = tools.length > 1 ? out[0].name : null; // 도구가 하나뿐이면 빼지 않고 안내만
           feedback = `You already called ${out[0].name} with exactly the same arguments several times in a row and received the result. Use that result and move on to the next step of the task.`;
@@ -129,6 +151,8 @@ async function runOnce({ cfg, profiles, backend, model, messages, tools, options
           feedback = `${bad}. Call the tool again with correct arguments.`;
           info.fixes.push('인자 오류 → JSON 방식으로 다시');
         }
+      } else if (looksLikeUnfinishedIntent(stripThinking(r.content)) && !canRetry()) {
+        return outOfTime(r.content);
       } else if (looksLikeUnfinishedIntent(stripThinking(r.content))) {
         profiles.bump(model, 'intentMisses');
         if (profiles.get(model).intentMisses >= 2) profiles.update(model, { mode: 'json' });
@@ -151,6 +175,10 @@ async function runOnce({ cfg, profiles, backend, model, messages, tools, options
   let lastText = '';
 
   for (let attempt = 0; attempt <= cfg.maxRetries; attempt++) {
+    if (attempt > 0 && !canRetry()) {
+      info.fixes.push('시간 부족 → 양식 재요청 중단');
+      break;
+    }
     const msgs = mergeTail(base, extra);
     let r;
     for (;;) {

@@ -24,6 +24,8 @@ Ollama / LM Studio 앞에 두면, 툴 콜링을 지원하지 않거나 서툰 �
 | 같은 호출을 계속 반복 | 그 도구를 한 번 빼서 다음 단계로 넘어가게 함 |
 | 컨텍스트 부족 (모델마다 한도가 다르고, Ollama 는 GPU 메모리 24GB 미만이면 기본 4k) | 모델 한도를 알아내고, 보내기 **전에** 필요한 크기를 계산해 `num_ctx` 를 맞춤. 한도를 넘으면 오래된 도구 결과를 줄여서 보냄 (아래 참고) |
 | 오래 걸리는 응답이 앱 쪽에서 5분 만에 끊김 | 응답을 일찍 시작하고 연결 유지 신호를 보내 끊기지 않게 함 |
+| 앱이 정해 둔 대기 시간을 넘김 (OPCT 는 한 단계 240초 고정) | 그 시간 안에 답하도록 다시 묻는 횟수를 줄이고, 넘길 것 같으면 **원인(CPU 사용·긴 컨텍스트)을 적어** 미리 알려 줌 |
+| 모델이 GPU 에 다 안 들어가 CPU 에서 돌아 느림 | 느린 응답이 오면 감지해 로그·`doctor`·오류 안내에 "모델의 약 N% 가 CPU" 로 알려 줌 |
 | 모델이 멈춤 | 첫 글자 대기 / 글자 사이 대기로 멈춤을 감지해 빨리 알려 줌 |
 
 모델마다 어떤 방식이 맞는지(기본 툴 콜링 / JSON 방식), 필요한 컨텍스트가 얼마인지는 `~/.opct-tool-adapter/models.json` 에 기억해서 다음부터는 시행착오 없이 처리합니다.
@@ -109,6 +111,7 @@ LM Studio 는 모델을 불러올 때 컨텍스트가 정해져서 요청마다 
 |---|---|
 | OPCT 에 "실행 가능한 AI 모델(CLI)이 아직 준비되지 않았습니다" | 어댑터가 꺼져 있으면 OPCT 가 Ollama 를 찾지 못합니다. `doctor` 를 실행해 보세요. 설치를 다시 실행하면 켜집니다 |
 | `prompt is longer than the context length` | 0.2.0 부터 자동 처리됩니다. 계속되면 `doctor` 의 최근 오류와 `maxNumCtx` 를 확인하세요 |
+| `로컬 모델 응답 시간이 초과되었습니다 (240s)` | OPCT 가 한 단계를 240초까지만 기다립니다. `doctor` 에서 모델의 **CPU 사용 %** 를 확인하세요. CPU 를 쓰고 있으면 더 작은 모델로 바꾸는 것이 가장 효과적입니다 (메모리 16GB PC 예: `gemma4:e4b`, `qwen3:8b`) |
 | 설치·업데이트 뒤에도 그대로 | OPCT 앱을 **완전히 종료**(트레이 아이콘까지)한 뒤 다시 켰는지 확인하세요 |
 | 어댑터를 빼고 원래대로 | `uninstall` 실행 후 OPCT 다시 켜기 |
 
@@ -124,7 +127,8 @@ LM Studio 는 모델을 불러올 때 컨텍스트가 정해져서 요청마다 
 | `mode` | `ADAPTER_MODE` | `auto` | `auto` / `json`(모든 모델 JSON 방식) / `native` |
 | `jsonModels` | `ADAPTER_JSON_MODELS` | `gemma3\|gemma4…` | 처음부터 JSON 방식으로 보낼 모델(정규식) |
 | `maxRetries` | `ADAPTER_MAX_RETRIES` | `2` | 양식·인자 오류 때 다시 묻는 횟수 |
-| `maxNumCtx` | `ADAPTER_MAX_CTX` | `32768` | 컨텍스트 자동 확장 최대값 (메모리가 적으면 줄이세요) |
+| `maxNumCtx` | `ADAPTER_MAX_CTX` | `32768` (메모리 16GB 이하 PC 는 `16384`) | 컨텍스트 자동 확장 최대값 (메모리가 적으면 줄이세요) |
+| `clientTimeoutMs` | `ADAPTER_CLIENT_TIMEOUT_MS` | `235000` | 앱이 한 요청을 기다려 주는 시간 (OPCT 240초에 맞춤, 0 이면 제한 없음) |
 | `numCtx` | `ADAPTER_NUM_CTX` | `0` | 0 이면 자동, 숫자면 항상 그 값 |
 | `firstTokenTimeoutMs` | `ADAPTER_FIRST_TOKEN_TIMEOUT_MS` | `180000` | 첫 글자까지 최대 대기 |
 | `idleTimeoutMs` | `ADAPTER_IDLE_TIMEOUT_MS` | `60000` | 글자 사이 최대 대기 (멈춤 감지) |

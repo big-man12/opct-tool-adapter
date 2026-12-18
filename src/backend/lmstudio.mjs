@@ -6,7 +6,7 @@ import { isContextLengthError, isSchemaRejected } from '../core/guards.mjs';
 export function createLmStudioBackend(cfg, profiles, log = () => {}) {
   const url = `${cfg.upstream}/v1/chat/completions`;
 
-  async function chat({ model, messages, tools = null, format = null, options = {}, signal }) {
+  async function chat({ model, messages, tools = null, format = null, options = {}, signal, timeLimitMs = 0 }) {
     const prof = profiles.get(model);
     const body = {
       model,
@@ -18,7 +18,7 @@ export function createLmStudioBackend(cfg, profiles, log = () => {}) {
     };
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const r = await postJson(url, body, { stream: false, totalTimeoutMs: Math.max(cfg.firstTokenTimeoutMs * 4, 600_000), signal });
+        const r = await postJson(url, body, { stream: false, totalTimeoutMs: timeLimitMs || Math.max(cfg.firstTokenTimeoutMs * 4, 600_000), signal });
         const msg = r.json?.choices?.[0]?.message || {};
         const toolCalls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : [])
           .filter((tc) => tc?.function?.name)
